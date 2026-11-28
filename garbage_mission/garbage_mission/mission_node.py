@@ -1,0 +1,329 @@
+import csv
+import json
+import math
+import os
+import time
+
+import rclpy
+from geometry_msgs.msg import Twist
+from rclpy.node import Node
+from sensor_msgs.msg import NavSatFix
+from std_msgs.msg import String
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def normalize_angle(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+class GarbageMissionNode(Node):
+    def __init__(self):
+        super().__init__('garbage_mission_node')
+
+        # Mode & Route Parameters
+        self.declare_parameter('gps_enabled', False)
+        self.declare_parameter('route_file', '/home/projects/garbage_route.csv')
+        self.declare_parameter('loop_route', True)
+
+        # Driving & Steering Parameters
+        self.declare_parameter('cruise_speed', 0.35)
+        self.declare_parameter('approach_speed', 0.25)
+        self.declare_parameter('steer_sign', -1.0)        # Flip to 1.0 if steering is inverted
+        self.declare_parameter('vision_steer_gain', 0.9)
+        self.declare_parameter('gps_steer_gain', 2.0)
+        self.declare_parameter('lookahead_m', 1.2)
+        self.declare_parameter('wheelbase_m', 0.32)
+
+        # Bottle Approach & Simulated Grab Parameters
+        self.declare_parameter('bottle_trigger_mm', 2500)
+        self.declare_parameter('grab_stop_mm', 300)
+        self.declare_parameter('grab_bottom_ratio', 0.85)
+        self.declare_parameter('confirm_frames', 3)
+        self.declare_parameter('grab_hold_sec', 3.0)
+        self.declare_parameter('cooldown_sec', 5.0)
+        self.declare_parameter('target_strategy', 'closest')  # 'closest' or 'highest_points'
+        self.declare_parameter('allow_unknown', True)
+
+        self.gps_enabled = bool(self.get_parameter('gps_enabled').value)
+        self.route_file = self.get_parameter('route_file').value
+        self.loop_route = bool(self.get_parameter('loop_route').value)
+        self.cruise_speed = float(self.get_parameter('cruise_speed').value)
+        self.approach_speed = float(self.get_parameter('approach_speed').value)
+        self.steer_sign = float(self.get_parameter('steer_sign').value)
+        self.vision_steer_gain = float(self.get_parameter('vision_steer_gain').value)
+        self.gps_steer_gain = float(self.get_parameter('gps_steer_gain').value)
+        self.lookahead_m = float(self.get_parameter('lookahead_m').value)
+        self.wheelbase_m = float(self.get_parameter('wheelbase_m').value)
+        self.bottle_trigger_mm = int(self.get_parameter('bottle_trigger_mm').value)
+        self.grab_stop_mm = int(self.get_parameter('grab_stop_mm').value)
+        self.grab_bottom_ratio = float(self.get_parameter('grab_bottom_ratio').value)
+        self.confirm_frames = int(self.get_parameter('confirm_frames').value)
+        self.grab_hold_sec = float(self.get_parameter('grab_hold_sec').value)
+        self.cooldown_sec = float(self.get_parameter('cooldown_sec').value)
+        self.target_strategy = self.get_parameter('target_strategy').value
+        self.allow_unknown = bool(self.get_parameter('allow_unknown').value)
+
+        # GPS / Route State
+        self.origin_lat = None
+        self.origin_lon = None
+        self.route_xy = []
+        self.wp_idx = None
+        self.x = None
+        self.y = None
+        self.yaw = None
+        self.prev_hdg_x = None
+        self.prev_hdg_y = None
+        self.last_fix_time = 0.0
+
+        if self.gps_enabled:
+            self._load_route()
+
+        # Vision & FSM State
+        self.state = 'FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE'
+        self.latest_target = None
+        self.last_det_time = 0.0
+        self.consec_hits = 0
+        self.state_enter_time = time.monotonic()
+        self.cooldown_until = 0.0
+        self.last_status_log = 0.0
+
+        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.create_subscription(String, '/bottle_detections', self.det_cb, 10)
+        self.create_subscription(NavSatFix, '/fix', self.fix_cb, 10)
+        self.timer = self.create_timer(0.1, self.control_loop)  # 10 Hz
+
+        self.get_logger().info(
+            f'Mission Node ready | state={self.state} | gps_enabled={self.gps_enabled} '
+            f'| steer_sign={self.steer_sign:+.1f} | grab_stop={self.grab_stop_mm}mm'
+        )
+
+    def _load_route(self):
+        if not os.path.exists(self.route_file):
+            self.get_logger().error(f'Route file not found: {self.route_file}')
+            return
+        latlons = []
+        with open(self.route_file, 'r') as fp:
+            reader = csv.DictReader(fp)
+            for row in reader:
+                latlons.append((float(row['lat']), float(row['lon'])))
+        if len(latlons) < 2:
+            self.get_logger().error('Route file needs at least 2 waypoints.')
+            return
+        self.origin_lat, self.origin_lon = latlons[0]
+        self.route_xy = [self._latlon_to_xy(lat, lon) for lat, lon in latlons]
+        self.get_logger().info(f'Loaded {len(self.route_xy)} GPS waypoints from {self.route_file}')
+
+    def _latlon_to_xy(self, lat, lon):
+        x = (lon - self.origin_lon) * math.cos(math.radians(self.origin_lat)) * 111320.0
+        y = (lat - self.origin_lat) * 111132.0
+        return (x, y)
+
+    def _set_state(self, new_state):
+        if new_state != self.state:
+            self.get_logger().info(f'STATE: {self.state} -> {new_state}')
+            self.state = new_state
+            self.state_enter_time = time.monotonic()
+
+    def fix_cb(self, msg: NavSatFix):
+        if not self.gps_enabled or self.origin_lat is None:
+            return
+        if msg.status.status < 0 or math.isnan(msg.latitude) or math.isnan(msg.longitude):
+            return
+
+        x, y = self._latlon_to_xy(msg.latitude, msg.longitude)
+        self.x, self.y = x, y
+        self.last_fix_time = time.monotonic()
+
+        if self.prev_hdg_x is None:
+            self.prev_hdg_x, self.prev_hdg_y = x, y
+        else:
+            dx = x - self.prev_hdg_x
+            dy = y - self.prev_hdg_y
+            if math.hypot(dx, dy) >= 0.20:
+                self.yaw = math.atan2(dy, dx)
+                self.prev_hdg_x, self.prev_hdg_y = x, y
+
+        if self.wp_idx is None and self.route_xy:
+            self.wp_idx = min(
+                range(len(self.route_xy)),
+                key=lambda i: math.hypot(self.route_xy[i][0] - x, self.route_xy[i][1] - y),
+            )
+
+    def _pick_target(self, detections):
+        valid = []
+        for d in detections:
+            if not self.allow_unknown and d.get('points', 0) <= 0:
+                continue
+            z = d.get('z_mm')
+            br = d.get('bottom_ratio', 0.0)
+            if z is not None and z <= self.bottle_trigger_mm:
+                valid.append(d)
+            elif z is None and br >= 0.65:
+                valid.append(d)
+
+        if not valid:
+            return None
+
+        if self.target_strategy == 'highest_points':
+            valid.sort(key=lambda d: (-d.get('points', 0), d.get('z_mm') or 99999))
+        else:
+            valid.sort(key=lambda d: (d.get('z_mm') or 99999, -d.get('bottom_ratio', 0.0)))
+        return valid[0]
+
+    def det_cb(self, msg: String):
+        try:
+            detections = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+
+        target = self._pick_target(detections)
+        if target is not None:
+            self.latest_target = target
+            self.last_det_time = time.monotonic()
+            self.consec_hits += 1
+        else:
+            self.consec_hits = 0
+
+    def _publish_cmd(self, linear_x: float, angular_z: float):
+        cmd = Twist()
+        cmd.linear.x = float(linear_x)
+        cmd.angular.z = float(angular_z)
+        self.cmd_pub.publish(cmd)
+
+    def _compute_gps_cmd(self, now):
+        if not self.route_xy or self.x is None or (now - self.last_fix_time) > 2.0:
+            if now - self.last_status_log > 2.0:
+                self.last_status_log = now
+                self.get_logger().warn('Waiting for valid GPS fix / route...')
+            return 0.0, 0.0
+
+        n = len(self.route_xy)
+        # Advance nearest waypoint within a forward window
+        best_i = self.wp_idx
+        best_d = float('inf')
+        for step in range(min(30, n)):
+            idx = (self.wp_idx + step) % n if self.loop_route else min(self.wp_idx + step, n - 1)
+            d = math.hypot(self.route_xy[idx][0] - self.x, self.route_xy[idx][1] - self.y)
+            if d < best_d:
+                best_d = d
+                best_i = idx
+        self.wp_idx = best_i
+
+        # Non-loop end check
+        if not self.loop_route and self.wp_idx >= n - 1:
+            end_dist = math.hypot(self.route_xy[-1][0] - self.x, self.route_xy[-1][1] - self.y)
+            if end_dist < 0.6:
+                if now - self.last_status_log > 2.0:
+                    self.last_status_log = now
+                    self.get_logger().info('Reached final GPS waypoint. Holding stop.')
+                return 0.0, 0.0
+
+        # If heading isn't initialized yet, roll straight slowly ~20 cm to measure yaw
+        if self.yaw is None:
+            if now - self.last_status_log > 1.5:
+                self.last_status_log = now
+                self.get_logger().info('Rolling forward slowly to initialize GPS heading...')
+            return self.approach_speed, 0.0
+
+        # Find lookahead waypoint
+        target_pt = self.route_xy[self.wp_idx]
+        for step in range(n):
+            idx = (self.wp_idx + step) % n if self.loop_route else min(self.wp_idx + step, n - 1)
+            px, py = self.route_xy[idx]
+            if math.hypot(px - self.x, py - self.y) >= self.lookahead_m:
+                target_pt = (px, py)
+                break
+            target_pt = (px, py)
+
+        angle_to_target = math.atan2(target_pt[1] - self.y, target_pt[0] - self.x)
+        alpha = normalize_angle(angle_to_target - self.yaw)
+        curvature = 2.0 * math.sin(alpha) / max(self.lookahead_m, 0.3)
+        steer_rad = math.atan(self.wheelbase_m * curvature)
+        angular_z = clamp(self.steer_sign * self.gps_steer_gain * steer_rad, -1.0, 1.0)
+        return self.cruise_speed, angular_z
+
+    def control_loop(self):
+        now = time.monotonic()
+
+        if self.state in ('IDLE_WAIT_BOTTLE', 'FOLLOW_GPS'):
+            # Check for confirmed bottle target outside cooldown
+            if now >= self.cooldown_until and self.consec_hits >= self.confirm_frames and self.latest_target:
+                self.get_logger().info(
+                    f"Locked onto {self.latest_target['color']} bottle "
+                    f"({self.latest_target['points']}pt, z={self.latest_target['z_mm']}mm)"
+                )
+                self._set_state('APPROACH_BOTTLE')
+                return
+
+            if self.state == 'FOLLOW_GPS':
+                lin, ang = self._compute_gps_cmd(now)
+                self._publish_cmd(lin, ang)
+            else:
+                self._publish_cmd(0.0, 0.0)
+
+        elif self.state == 'APPROACH_BOTTLE':
+            # Lost bottle watchdog
+            if self.latest_target is None or (now - self.last_det_time) > 1.0:
+                self.get_logger().warn('Lost bottle during approach — resuming.')
+                self.consec_hits = 0
+                self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
+                return
+
+            t = self.latest_target
+            z_mm = t.get('z_mm')
+            br = t.get('bottom_ratio', 0.0)
+            ex = t.get('error_x', 0.0)
+
+            # Check claw pickup envelope (bottom_ratio fallback only when stereo depth drops out)
+            if (z_mm is not None and z_mm <= self.grab_stop_mm) or (z_mm is None and br >= self.grab_bottom_ratio):
+                self._publish_cmd(0.0, 0.0)
+                self.get_logger().info(
+                    f"IN CLAW RANGE! Stopping for simulated grab | color={t['color']} "
+                    f"pts={t['points']} ex={ex:+.2f} z={z_mm}mm bottom={br:.2f}"
+                )
+                self._set_state('SIMULATED_GRAB')
+                return
+
+            # Positive error_x = bottle to the right -> steer right
+            angular_z = clamp(-self.steer_sign * self.vision_steer_gain * ex, -1.0, 1.0)
+            self._publish_cmd(self.approach_speed, angular_z)
+
+        elif self.state == 'SIMULATED_GRAB':
+            self._publish_cmd(0.0, 0.0)
+            if (now - self.state_enter_time) >= self.grab_hold_sec:
+                # TODO: Call teammate's grabber servo service here once arm is built
+                self.get_logger().info(
+                    f'SIMULATED GRAB COMPLETE — {self.cooldown_sec:.0f}s bottle lockout active.'
+                )
+                self.cooldown_until = now + self.cooldown_sec
+                self.consec_hits = 0
+                self.latest_target = None
+                self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
+
+    def stop_car(self):
+        self._publish_cmd(0.0, 0.0)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = GarbageMissionNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.stop_car()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
