@@ -9,6 +9,7 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from sensor_msgs.msg import NavSatFix
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 
 
 def clamp(val, lo, hi):
@@ -103,6 +104,15 @@ class GarbageMissionNode(Node):
             f'Mission Node ready | state={self.state} | gps_enabled={self.gps_enabled} '
             f'| steer_sign={self.steer_sign:+.1f} | grab_stop={self.grab_stop_mm}mm'
         )
+
+        # Grabber State
+        self.declare_parameter('use_grabber', True)
+        self.decalre_parameter('grab_timeout_sec', 15.0)
+        self.use_grabber = bool(self.get_parameter('use_grabber').value)
+        self.grab_timeout_sec = float(self.get_paramter('grab_timeout_sec').value)
+
+        self.pickup_client = self.create_client(Trigger, 'grabber/pickup')
+        self.grab_future = None
 
     def _load_route(self):
         if not os.path.exists(self.route_file):
