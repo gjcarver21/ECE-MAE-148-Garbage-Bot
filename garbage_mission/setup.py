@@ -21,6 +21,7 @@ setup(
             'gps_node = garbage_mission.gps_node:main',
             'record_path = garbage_mission.record_path:main',
             'mission_node = garbage_mission.mission_node:main',
+            'grabber_node = garbage_mission.grabber_node:main',
         ],
     },
 )
