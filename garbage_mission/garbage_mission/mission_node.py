@@ -29,28 +29,32 @@ class GarbageMissionNode(Node):
         super().__init__('garbage_mission_node')
 
         # Mode & Route Parameters
-        self.declare_parameter('gps_enabled', False)
+        self.declare_parameter('gps_enabled', True)
         self.declare_parameter('route_file', '/home/projects/garbage_route.csv')
         self.declare_parameter('loop_route', True)
 
         # Driving & Steering Parameters
-        self.declare_parameter('cruise_speed', 0.35)
-        self.declare_parameter('approach_speed', 0.25)
-        self.declare_parameter('steer_sign', -1.0)        # Flip to 1.0 if steering is inverted
+        self.declare_parameter('cruise_speed', 0.25)
+        self.declare_parameter('approach_speed', 0.22)
+        self.declare_parameter('steer_sign', -1.0)         # Flip to 1.0 if steering is inverted
         self.declare_parameter('vision_steer_gain', 0.9)
         self.declare_parameter('gps_steer_gain', 2.0)
         self.declare_parameter('lookahead_m', 1.2)
         self.declare_parameter('wheelbase_m', 0.32)
 
-        # Bottle Approach & Simulated Grab Parameters
-        self.declare_parameter('bottle_trigger_mm', 2500)
-        self.declare_parameter('grab_stop_mm', 300)
-        self.declare_parameter('grab_bottom_ratio', 0.85)
-        self.declare_parameter('confirm_frames', 3)
+        # Bottle Approach & Grab Parameters
+        self.declare_parameter('bottle_trigger_mm', 4800)
+        self.declare_parameter('grab_stop_mm', 360)
+        self.declare_parameter('grab_bottom_ratio', 0.90)
+        self.declare_parameter('confirm_frames', 1)
         self.declare_parameter('grab_hold_sec', 3.0)
         self.declare_parameter('cooldown_sec', 5.0)
         self.declare_parameter('target_strategy', 'closest')  # 'closest' or 'highest_points'
         self.declare_parameter('allow_unknown', True)
+
+        # Hardware Grabber Parameters (set use_grabber:=true once grabber_node is running)
+        self.declare_parameter('use_grabber', False)
+        self.declare_parameter('grab_timeout_sec', 15.0)
 
         self.gps_enabled = bool(self.get_parameter('gps_enabled').value)
         self.route_file = self.get_parameter('route_file').value
@@ -70,6 +74,8 @@ class GarbageMissionNode(Node):
         self.cooldown_sec = float(self.get_parameter('cooldown_sec').value)
         self.target_strategy = self.get_parameter('target_strategy').value
         self.allow_unknown = bool(self.get_parameter('allow_unknown').value)
+        self.use_grabber = bool(self.get_parameter('use_grabber').value)
+        self.grab_timeout_sec = float(self.get_parameter('grab_timeout_sec').value)
 
         # GPS / Route State
         self.origin_lat = None
@@ -96,23 +102,18 @@ class GarbageMissionNode(Node):
         self.last_status_log = 0.0
 
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.pickup_client = self.create_client(Trigger, 'grabber/pickup')
+        self.grab_future = None
+
         self.create_subscription(String, '/bottle_detections', self.det_cb, 10)
         self.create_subscription(NavSatFix, '/fix', self.fix_cb, 10)
         self.timer = self.create_timer(0.1, self.control_loop)  # 10 Hz
 
         self.get_logger().info(
             f'Mission Node ready | state={self.state} | gps_enabled={self.gps_enabled} '
-            f'| steer_sign={self.steer_sign:+.1f} | grab_stop={self.grab_stop_mm}mm'
+            f'| steer_sign={self.steer_sign:+.1f} | grab_stop={self.grab_stop_mm}mm '
+            f'| use_grabber={self.use_grabber}'
         )
-
-        # Grabber State
-        self.declare_parameter('use_grabber', True)
-        self.decalre_parameter('grab_timeout_sec', 15.0)
-        self.use_grabber = bool(self.get_parameter('use_grabber').value)
-        self.grab_timeout_sec = float(self.get_paramter('grab_timeout_sec').value)
-
-        self.pickup_client = self.create_client(Trigger, 'grabber/pickup')
-        self.grab_future = None
 
     def _load_route(self):
         if not os.path.exists(self.route_file):
@@ -140,6 +141,8 @@ class GarbageMissionNode(Node):
             self.get_logger().info(f'STATE: {self.state} -> {new_state}')
             self.state = new_state
             self.state_enter_time = time.monotonic()
+            if new_state == 'SIMULATED_GRAB':
+                self.grab_future = None
 
     def fix_cb(self, msg: NavSatFix):
         if not self.gps_enabled or self.origin_lat is None:
@@ -175,7 +178,7 @@ class GarbageMissionNode(Node):
             br = d.get('bottom_ratio', 0.0)
             if z is not None and z <= self.bottle_trigger_mm:
                 valid.append(d)
-            elif z is None and br >= 0.65:
+            elif z is None and br >= 0.25:
                 valid.append(d)
 
         if not valid:
@@ -199,13 +202,23 @@ class GarbageMissionNode(Node):
             self.last_det_time = time.monotonic()
             self.consec_hits += 1
         else:
-            self.consec_hits = 0
+            self.consec_hits = max(0, self.consec_hits - 1)
 
     def _publish_cmd(self, linear_x: float, angular_z: float):
         cmd = Twist()
         cmd.linear.x = float(linear_x)
         cmd.angular.z = float(angular_z)
         self.cmd_pub.publish(cmd)
+
+    def _finish_grab(self, now, label='SIMULATED GRAB COMPLETE'):
+        self.get_logger().info(
+            f'{label} — {self.cooldown_sec:.0f}s bottle lockout active.'
+        )
+        self.cooldown_until = now + self.cooldown_sec
+        self.consec_hits = 0
+        self.latest_target = None
+        self.grab_future = None
+        self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
 
     def _compute_gps_cmd(self, now):
         if not self.route_xy or self.x is None or (now - self.last_fix_time) > 2.0:
@@ -279,11 +292,18 @@ class GarbageMissionNode(Node):
                 self._publish_cmd(0.0, 0.0)
 
         elif self.state == 'APPROACH_BOTTLE':
-            # Lost bottle watchdog
+            # Lost bottle watchdog (with under-lens claw zone fallback)
             if self.latest_target is None or (now - self.last_det_time) > 1.0:
-                self.get_logger().warn('Lost bottle during approach — resuming.')
-                self.consec_hits = 0
-                self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
+                lz = self.latest_target.get('z_mm') if self.latest_target else None
+                lbr = self.latest_target.get('bottom_ratio', 0.0) if self.latest_target else 0.0
+                if (lz is not None and lz <= 550) or lbr >= 0.78:
+                    self._publish_cmd(0.0, 0.0)
+                    self.get_logger().info(f'Bottle in under-lens claw zone (last z={lz}mm) -> grab')
+                    self._set_state('SIMULATED_GRAB')
+                else:
+                    self.get_logger().warn('Lost bottle during approach - resuming.')
+                    self.consec_hits = 0
+                    self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
                 return
 
             t = self.latest_target
@@ -295,7 +315,7 @@ class GarbageMissionNode(Node):
             if (z_mm is not None and z_mm <= self.grab_stop_mm) or (z_mm is None and br >= self.grab_bottom_ratio):
                 self._publish_cmd(0.0, 0.0)
                 self.get_logger().info(
-                    f"IN CLAW RANGE! Stopping for simulated grab | color={t['color']} "
+                    f"IN CLAW RANGE! Stopping for grab | color={t['color']} "
                     f"pts={t['points']} ex={ex:+.2f} z={z_mm}mm bottom={br:.2f}"
                 )
                 self._set_state('SIMULATED_GRAB')
@@ -307,15 +327,29 @@ class GarbageMissionNode(Node):
 
         elif self.state == 'SIMULATED_GRAB':
             self._publish_cmd(0.0, 0.0)
-            if (now - self.state_enter_time) >= self.grab_hold_sec:
-                # TODO: Call teammate's grabber servo service here once arm is built
-                self.get_logger().info(
-                    f'SIMULATED GRAB COMPLETE — {self.cooldown_sec:.0f}s bottle lockout active.'
-                )
-                self.cooldown_until = now + self.cooldown_sec
-                self.consec_hits = 0
-                self.latest_target = None
-                self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
+            elapsed = now - self.state_enter_time
+
+            if self.use_grabber:
+                if self.grab_future is None:
+                    if self.pickup_client.service_is_ready():
+                        self.get_logger().info('Calling grabber/pickup service...')
+                        self.grab_future = self.pickup_client.call_async(Trigger.Request())
+                    elif elapsed >= self.grab_hold_sec:
+                        self.get_logger().warn('grabber/pickup service unavailable — falling back to simulated hold.')
+                        self._finish_grab(now, 'SIMULATED GRAB COMPLETE')
+                else:
+                    if self.grab_future.done():
+                        try:
+                            res = self.grab_future.result()
+                            self.get_logger().info(f'Grabber result: success={res.success} ({res.message})')
+                        except Exception as exc:
+                            self.get_logger().error(f'Grabber service call failed: {exc}')
+                        self._finish_grab(now, 'GRAB COMPLETE')
+                    elif elapsed >= self.grab_timeout_sec:
+                        self.get_logger().warn(f'Grabber timed out after {self.grab_timeout_sec:.1f}s.')
+                        self._finish_grab(now, 'GRAB TIMED OUT')
+            elif elapsed >= self.grab_hold_sec:
+                self._finish_grab(now, 'SIMULATED GRAB COMPLETE')
 
     def stop_car(self):
         self._publish_cmd(0.0, 0.0)
