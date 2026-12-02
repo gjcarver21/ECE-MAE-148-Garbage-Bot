@@ -15,8 +15,8 @@ from ultralytics import YOLO
 # --- Config ---
 MODEL_PATH = '/home/projects/yolov8n.pt'
 BOTTLE_CLASS_ID = 39   # COCO class ID for 'bottle'
-CONF_THRESH = 0.40
-FPS = 5
+CONF_THRESH = 0.18
+DEFAULT_FPS = 6
 STREAM_PORT = 5000
 ENABLE_DEPTH = True
 
@@ -33,10 +33,11 @@ COLOR_POINTS = {
 
 
 class MjpegStreamServer:
-    def __init__(self, port=5000):
+    def __init__(self, port=5000, fps=DEFAULT_FPS):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._latest_jpeg = None
+        self._fps = max(1, int(fps))
         ref = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -53,7 +54,7 @@ class MjpegStreamServer:
                         self.wfile.write(
                             b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + jpeg + b'\r\n'
                         )
-                        ref._stop_event.wait(1.0 / FPS)
+                        ref._stop_event.wait(1.0 / ref._fps)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
@@ -83,17 +84,24 @@ class MjpegStreamServer:
 class OakDBottleNode(Node):
     def __init__(self):
         super().__init__('oakd_bottle_node')
+        self.declare_parameter('enable_stream', False)
+        self.declare_parameter('fps', DEFAULT_FPS)
+
+        self.enable_stream = bool(self.get_parameter('enable_stream').value)
+        self.fps = max(1, int(self.get_parameter('fps').value))
+
         self.det_pub = self.create_publisher(String, '/bottle_detections', 10)
         self.model = YOLO(MODEL_PATH)
-        self.streamer = MjpegStreamServer(STREAM_PORT)
+        self.streamer = MjpegStreamServer(STREAM_PORT, self.fps) if self.enable_stream else None
+        self._last_det_log = 0.0
 
-        # DepthAI v3 setup (USB 2.0 + 5 FPS)
+        # DepthAI v3 setup (USB 2.0)
         self.device = dai.Device(maxUsbSpeed=dai.UsbSpeed.HIGH)
         self.pipeline = dai.Pipeline(self.device)
 
         cam_rgb = self.pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
         rgb_out = cam_rgb.requestOutput(
-            (640, 360), type=dai.ImgFrame.Type.BGR888p, fps=FPS
+            (640, 360), type=dai.ImgFrame.Type.BGR888p, fps=self.fps
         )
         self.q_rgb = rgb_out.createOutputQueue(maxSize=1, blocking=False)
 
@@ -101,8 +109,8 @@ class OakDBottleNode(Node):
         if ENABLE_DEPTH:
             left = self.pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
             right = self.pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
-            left_out = left.requestOutput((640, 400), fps=FPS)
-            right_out = right.requestOutput((640, 400), fps=FPS)
+            left_out = left.requestOutput((640, 400), fps=self.fps)
+            right_out = right.requestOutput((640, 400), fps=self.fps)
 
             stereo = self.pipeline.create(dai.node.StereoDepth)
             stereo.setLeftRightCheck(True)
@@ -113,10 +121,15 @@ class OakDBottleNode(Node):
             self.q_depth = stereo.depth.createOutputQueue(maxSize=1, blocking=False)
 
         self.pipeline.start()
-        self.timer = self.create_timer(1.0 / FPS, self.process_frame)
-        self.get_logger().info(
-            f'OAK-D Bottle Node running! Stream: http://ucsdrobocar-148-04.local:{STREAM_PORT}'
-        )
+        self.timer = self.create_timer(1.0 / self.fps, self.process_frame)
+        if self.enable_stream:
+            self.get_logger().info(
+                f'OAK-D Bottle Node running ({self.fps} FPS) | Stream: http://ucsdrobocar-148-04.local:{STREAM_PORT}'
+            )
+        else:
+            self.get_logger().info(
+                f'OAK-D Bottle Node running headless ({self.fps} FPS, live stream OFF)'
+            )
 
     def classify_color_hsv(self, bgr_crop):
         if bgr_crop.size == 0:
@@ -176,7 +189,7 @@ class OakDBottleNode(Node):
             frame,
             classes=[BOTTLE_CLASS_ID],
             conf=CONF_THRESH,
-            imgsz=320,
+            imgsz=512,
             verbose=False,
         )[0]
         ms = (time.time() - t0) * 1000.0
@@ -203,11 +216,12 @@ class OakDBottleNode(Node):
                 'bottom_ratio': round(bottom_ratio, 3),
             })
 
-            z_str = f'{z_mm}mm' if z_mm else 'N/A'
-            label = f'{color}({points}pt) H:{med_hue:.0f} ex:{error_x:+.2f} z:{z_str}'
-            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(frame, label, (x1, max(20, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 2)
+            if self.streamer is not None:
+                z_str = f'{z_mm}mm' if z_mm else 'N/A'
+                label = f'{color}({points}pt) H:{med_hue:.0f} ex:{error_x:+.2f} z:{z_str}'
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(frame, label, (x1, max(20, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 2)
 
         # Sort closest bottle first (fallback to bottom_ratio if depth is None)
         detections.sort(key=lambda d: d['z_mm'] if d['z_mm'] is not None else 99999)
@@ -216,12 +230,23 @@ class OakDBottleNode(Node):
         msg.data = json.dumps(detections)
         self.det_pub.publish(msg)
 
-        cv2.putText(frame, f'ROS2 | Infer: {ms:.0f}ms', (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
-        self.streamer.update(frame)
+        now = time.monotonic()
+        if detections and (now - self._last_det_log) >= 1.0:
+            self._last_det_log = now
+            top = detections[0]
+            self.get_logger().info(
+                f"Detected {len(detections)} bottle(s) | closest: {top['color']} "
+                f"ex={top['error_x']:+.2f} z={top['z_mm']}mm ({ms:.0f}ms)"
+            )
+
+        if self.streamer is not None:
+            cv2.putText(frame, f'ROS2 | Infer: {ms:.0f}ms', (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+            self.streamer.update(frame)
 
     def cleanup(self):
-        self.streamer.shutdown()
+        if self.streamer is not None:
+            self.streamer.shutdown()
         self.pipeline.stop()
         self.device.close()
 
