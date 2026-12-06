@@ -35,17 +35,21 @@ class GarbageMissionNode(Node):
 
         # Driving & Steering Parameters
         self.declare_parameter('cruise_speed', 0.25)
-        self.declare_parameter('approach_speed', 0.22)
+        self.declare_parameter('approach_speed', 0.19)
         self.declare_parameter('steer_sign', -1.0)         # Flip to 1.0 if steering is inverted
-        self.declare_parameter('vision_steer_gain', 0.9)
+        self.declare_parameter('vision_steer_gain', 1.5)
+        self.declare_parameter('vision_steer_ki', 0.4)
+        self.declare_parameter('vision_steer_kd', 0.25)
+        self.declare_parameter('target_ex', -0.06)
+        self.declare_parameter('steer_trim', 0.082)
         self.declare_parameter('gps_steer_gain', 2.0)
         self.declare_parameter('lookahead_m', 1.2)
         self.declare_parameter('wheelbase_m', 0.32)
 
         # Bottle Approach & Grab Parameters
         self.declare_parameter('bottle_trigger_mm', 4800)
-        self.declare_parameter('grab_stop_mm', 360)
-        self.declare_parameter('grab_bottom_ratio', 0.90)
+        self.declare_parameter('grab_stop_mm', 555)
+        self.declare_parameter('grab_bottom_ratio', 0.85)
         self.declare_parameter('confirm_frames', 1)
         self.declare_parameter('grab_hold_sec', 3.0)
         self.declare_parameter('cooldown_sec', 5.0)
@@ -63,6 +67,10 @@ class GarbageMissionNode(Node):
         self.approach_speed = float(self.get_parameter('approach_speed').value)
         self.steer_sign = float(self.get_parameter('steer_sign').value)
         self.vision_steer_gain = float(self.get_parameter('vision_steer_gain').value)
+        self.vision_steer_ki = float(self.get_parameter('vision_steer_ki').value)
+        self.vision_steer_kd = float(self.get_parameter('vision_steer_kd').value)
+        self.target_ex = float(self.get_parameter('target_ex').value)
+        self.steer_trim = float(self.get_parameter('steer_trim').value)
         self.gps_steer_gain = float(self.get_parameter('gps_steer_gain').value)
         self.lookahead_m = float(self.get_parameter('lookahead_m').value)
         self.wheelbase_m = float(self.get_parameter('wheelbase_m').value)
@@ -96,23 +104,34 @@ class GarbageMissionNode(Node):
         self.state = 'FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE'
         self.latest_target = None
         self.last_det_time = 0.0
+        self.prev_ex = None
+        self.prev_ex_time = 0.0
+        self.ex_integral = 0.0
         self.consec_hits = 0
         self.state_enter_time = time.monotonic()
         self.cooldown_until = 0.0
         self.last_status_log = 0.0
 
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.stats_pub = self.create_publisher(String, '/mission_stats', 10)
+        self.total_usd = 0.0
+        self.copper_collected = 0
+        self.bottles_collected = 0
+        self.other_collected = 0
+        self.grab_target = None
         self.pickup_client = self.create_client(Trigger, 'grabber/pickup')
         self.grab_future = None
 
         self.create_subscription(String, '/bottle_detections', self.det_cb, 10)
         self.create_subscription(NavSatFix, '/fix', self.fix_cb, 10)
-        self.timer = self.create_timer(0.1, self.control_loop)  # 10 Hz
+        self.timer = self.create_timer(0.02, self.control_loop)  # 50 Hz
 
         self.get_logger().info(
             f'Mission Node ready | state={self.state} | gps_enabled={self.gps_enabled} '
-            f'| steer_sign={self.steer_sign:+.1f} | grab_stop={self.grab_stop_mm}mm '
-            f'| use_grabber={self.use_grabber}'
+            f'| speed={self.approach_speed:.2f} | trim={self.steer_trim:+.2f} '
+            f'| target_ex={self.target_ex:+.2f} | kp={self.vision_steer_gain:.1f} '
+            f'ki={self.vision_steer_ki:.1f} kd={self.vision_steer_kd:.2f} '
+            f'| grab_stop={self.grab_stop_mm}mm | use_grabber={self.use_grabber}'
         )
 
     def _load_route(self):
@@ -140,6 +159,8 @@ class GarbageMissionNode(Node):
         if new_state != self.state:
             self.get_logger().info(f'STATE: {self.state} -> {new_state}')
             self.state = new_state
+            self.prev_ex = None
+            self.ex_integral = 0.0
             self.state_enter_time = time.monotonic()
             if new_state == 'SIMULATED_GRAB':
                 self.grab_future = None
@@ -147,7 +168,7 @@ class GarbageMissionNode(Node):
     def fix_cb(self, msg: NavSatFix):
         if not self.gps_enabled or self.origin_lat is None:
             return
-        if msg.status.status < 0 or math.isnan(msg.latitude) or math.isnan(msg.longitude):
+        if msg.status.status < 1 or math.isnan(msg.latitude) or math.isnan(msg.longitude):
             return
 
         x, y = self._latlon_to_xy(msg.latitude, msg.longitude)
@@ -207,16 +228,46 @@ class GarbageMissionNode(Node):
     def _publish_cmd(self, linear_x: float, angular_z: float):
         cmd = Twist()
         cmd.linear.x = float(linear_x)
-        cmd.angular.z = float(angular_z)
+        cmd.angular.z = float(clamp(angular_z + self.steer_trim, -1.0, 1.0))
         self.cmd_pub.publish(cmd)
 
+    def _publish_stats(self):
+        msg = String()
+        msg.data = json.dumps({
+            'total_usd': round(self.total_usd, 2),
+            'copper': self.copper_collected,
+            'bottles': self.bottles_collected,
+            'other': self.other_collected,
+        })
+        self.stats_pub.publish(msg)
+
     def _finish_grab(self, now, label='SIMULATED GRAB COMPLETE'):
-        self.get_logger().info(
-            f'{label} — {self.cooldown_sec:.0f}s bottle lockout active.'
-        )
+        if 'TIMED OUT' not in label and self.grab_target is not None:
+            val = float(self.grab_target.get('points', 0.0))
+            cat = self.grab_target.get('category', 'other')
+            col = self.grab_target.get('color', 'unknown')
+            reg = self.grab_target.get('region', '')
+            self.total_usd = round(self.total_usd + val, 2)
+            if cat == 'copper_scrap':
+                self.copper_collected += 1
+            elif cat == 'plastic_bottle':
+                self.bottles_collected += 1
+            else:
+                self.other_collected += 1
+            self._publish_stats()
+            self.get_logger().info(
+                f"{label} | {col} ({cat}) +${val:.2f} | Total: ${self.total_usd:.2f} "
+                f"({self.copper_collected} copper, {self.bottles_collected} bottle) | {reg} "
+                f"— {self.cooldown_sec:.0f}s lockout."
+            )
+        else:
+            self.get_logger().info(
+                f'{label} — {self.cooldown_sec:.0f}s bottle lockout active.'
+            )
         self.cooldown_until = now + self.cooldown_sec
         self.consec_hits = 0
         self.latest_target = None
+        self.grab_target = None
         self.grab_future = None
         self._set_state('FOLLOW_GPS' if self.gps_enabled else 'IDLE_WAIT_BOTTLE')
 
@@ -237,6 +288,9 @@ class GarbageMissionNode(Node):
             if d < best_d:
                 best_d = d
                 best_i = idx
+        if best_d > 2.5:
+            # Car was moved / far off window -> re-lock to globally nearest waypoint
+            best_i = min(range(n), key=lambda i: math.hypot(self.route_xy[i][0] - self.x, self.route_xy[i][1] - self.y))
         self.wp_idx = best_i
 
         # Non-loop end check
@@ -279,8 +333,8 @@ class GarbageMissionNode(Node):
             # Check for confirmed bottle target outside cooldown
             if now >= self.cooldown_until and self.consec_hits >= self.confirm_frames and self.latest_target:
                 self.get_logger().info(
-                    f"Locked onto {self.latest_target['color']} bottle "
-                    f"({self.latest_target['points']}pt, z={self.latest_target['z_mm']}mm)"
+                    f"Locked onto {self.latest_target['color']} ({self.latest_target.get('category', 'item')}) "
+                    f"(${float(self.latest_target.get('points', 0.0)):.2f}, z={self.latest_target['z_mm']}mm)"
                 )
                 self._set_state('APPROACH_BOTTLE')
                 return
@@ -293,12 +347,13 @@ class GarbageMissionNode(Node):
 
         elif self.state == 'APPROACH_BOTTLE':
             # Lost bottle watchdog (with under-lens claw zone fallback)
-            if self.latest_target is None or (now - self.last_det_time) > 1.0:
+            if self.latest_target is None or (now - self.last_det_time) > 0.4:
                 lz = self.latest_target.get('z_mm') if self.latest_target else None
                 lbr = self.latest_target.get('bottom_ratio', 0.0) if self.latest_target else 0.0
-                if (lz is not None and lz <= 550) or lbr >= 0.78:
+                if (lz is not None and lz <= 700) or (lz is None and lbr >= 0.78):
                     self._publish_cmd(0.0, 0.0)
                     self.get_logger().info(f'Bottle in under-lens claw zone (last z={lz}mm) -> grab')
+                    self.grab_target = dict(self.latest_target) if self.latest_target else None
                     self._set_state('SIMULATED_GRAB')
                 else:
                     self.get_logger().warn('Lost bottle during approach - resuming.')
@@ -316,13 +371,32 @@ class GarbageMissionNode(Node):
                 self._publish_cmd(0.0, 0.0)
                 self.get_logger().info(
                     f"IN CLAW RANGE! Stopping for grab | color={t['color']} "
-                    f"pts={t['points']} ex={ex:+.2f} z={z_mm}mm bottom={br:.2f}"
+                    f"cat={t.get('category', 'item')} val=${float(t.get('points', 0.0)):.2f} "
+                    f"ex={ex:+.2f} z={z_mm}mm bottom={br:.2f}"
                 )
+                self.grab_target = dict(t)
                 self._set_state('SIMULATED_GRAB')
                 return
 
-            # Positive error_x = bottle to the right -> steer right
-            angular_z = clamp(-self.steer_sign * self.vision_steer_gain * ex, -1.0, 1.0)
+            # PID vision steering toward claw center (target_ex)
+            err = ex - self.target_ex
+            dex = 0.0
+            if self.prev_ex is not None and (self.last_det_time - self.prev_ex_time) > 0.02:
+                dex = clamp((ex - self.prev_ex) / (self.last_det_time - self.prev_ex_time), -1.5, 1.5)
+            if self.last_det_time != self.prev_ex_time:
+                dt = clamp(self.last_det_time - self.prev_ex_time, 0.0, 0.5) if self.prev_ex is not None else 0.0
+                self.ex_integral = clamp(self.ex_integral + err * dt, -0.35, 0.35)
+                self.prev_ex = ex
+                self.prev_ex_time = self.last_det_time
+            angular_z = clamp(
+                -self.steer_sign * (
+                    self.vision_steer_gain * err
+                    + self.vision_steer_ki * self.ex_integral
+                    + self.vision_steer_kd * dex
+                ),
+                -1.0,
+                1.0,
+            )
             self._publish_cmd(self.approach_speed, angular_z)
 
         elif self.state == 'SIMULATED_GRAB':

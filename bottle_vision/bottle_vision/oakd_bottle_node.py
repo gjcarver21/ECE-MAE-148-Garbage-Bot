@@ -1,4 +1,5 @@
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,8 +10,11 @@ import numpy as np
 import rclpy
 import torch
 from rclpy.node import Node
+from sensor_msgs.msg import NavSatFix
 from std_msgs.msg import String
 from ultralytics import YOLO
+
+from bottle_vision.region_pricing import lookup_region_pricing
 
 # --- Config ---
 MODEL_PATH = '/home/projects/yolov8n.pt'
@@ -22,14 +26,6 @@ ENABLE_DEPTH = True
 
 torch.set_num_threads(1)
 cv2.setNumThreads(1)
-
-COLOR_POINTS = {
-    'red': 10,
-    'blue': 5,
-    'green': 3,
-    'yellow': 1,
-    'unknown': 0,
-}
 
 
 class MjpegStreamServer:
@@ -86,11 +82,45 @@ class OakDBottleNode(Node):
         super().__init__('oakd_bottle_node')
         self.declare_parameter('enable_stream', False)
         self.declare_parameter('fps', DEFAULT_FPS)
+        self.declare_parameter('override_lat', float('nan'))
+        self.declare_parameter('override_lon', float('nan'))
+        self.declare_parameter('copper_piece_lbs', 0.25)
 
         self.enable_stream = bool(self.get_parameter('enable_stream').value)
         self.fps = max(1, int(self.get_parameter('fps').value))
+        self.override_lat = float(self.get_parameter('override_lat').value)
+        self.override_lon = float(self.get_parameter('override_lon').value)
+        self.copper_piece_lbs = float(self.get_parameter('copper_piece_lbs').value)
 
         self.det_pub = self.create_publisher(String, '/bottle_detections', 10)
+        self.create_subscription(NavSatFix, '/fix', self.fix_cb, 10)
+        self.create_subscription(String, '/mission_stats', self.stats_cb, 10)
+
+        self._pricing_lock = threading.Lock()
+        self._pricing = {
+            'region_label': 'Locating...',
+            'subdivision_code': '',
+            'country_code': '',
+            'bottle_usd': 0.05,
+            'copper_usd': 1.00,
+            'copper_spot_usd_lb': 5.00,
+            'copper_live': False,
+            'program': 'Loading',
+            'source': 'INIT',
+        }
+        self._last_geo_lat = None
+        self._last_geo_lon = None
+        self._geo_inflight = False
+        self._used_gps_fix = False
+        self._mission_stats = {'total_usd': 0.0, 'copper': 0, 'bottles': 0, 'other': 0}
+
+        # Start initial online lookup (override coords if given, else IP geolocation until GPS /fix arrives)
+        has_override = not (math.isnan(self.override_lat) or math.isnan(self.override_lon))
+        if has_override:
+            self._trigger_region_lookup(self.override_lat, self.override_lon, from_gps=True)
+        else:
+            self._trigger_region_lookup(None, None, from_gps=False)
+
         self.model = YOLO(MODEL_PATH)
         self.streamer = MjpegStreamServer(STREAM_PORT, self.fps) if self.enable_stream else None
         self._last_det_log = 0.0
@@ -131,6 +161,54 @@ class OakDBottleNode(Node):
                 f'OAK-D Bottle Node running headless ({self.fps} FPS, live stream OFF)'
             )
 
+    def _trigger_region_lookup(self, lat, lon, from_gps=False):
+        with self._pricing_lock:
+            if self._geo_inflight:
+                return
+            self._geo_inflight = True
+
+        def worker():
+            try:
+                res = lookup_region_pricing(lat, lon, copper_piece_lbs=self.copper_piece_lbs, timeout=5.0)
+                with self._pricing_lock:
+                    self._pricing = res
+                    if from_gps and lat is not None and lon is not None:
+                        self._last_geo_lat = lat
+                        self._last_geo_lon = lon
+                        self._used_gps_fix = True
+                self.get_logger().info(
+                    f"Regional pricing updated [{res['source']}]: {res['region_label']} "
+                    f"| copper_scrap=${res['copper_usd']:.2f} (spot ${res['copper_spot_usd_lb']:.2f}/lb) "
+                    f"| plastic_bottle=${res['bottle_usd']:.2f} ({res['program']})"
+                )
+            except Exception as exc:
+                self.get_logger().warn(f'Regional pricing lookup error: {exc}')
+            finally:
+                with self._pricing_lock:
+                    self._geo_inflight = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def fix_cb(self, msg: NavSatFix):
+        # Respect manual override_lat/lon if explicitly configured
+        if not (math.isnan(self.override_lat) or math.isnan(self.override_lon)):
+            return
+        if msg.status.status < 0 or math.isnan(msg.latitude) or math.isnan(msg.longitude):
+            return
+        lat, lon = float(msg.latitude), float(msg.longitude)
+        if not self._used_gps_fix or self._last_geo_lat is None:
+            self._trigger_region_lookup(lat, lon, from_gps=True)
+            return
+        # Re-query if moved > ~1 km (~0.009 deg)
+        if abs(lat - self._last_geo_lat) > 0.009 or abs(lon - self._last_geo_lon) > 0.009:
+            self._trigger_region_lookup(lat, lon, from_gps=True)
+
+    def stats_cb(self, msg: String):
+        try:
+            self._mission_stats = json.loads(msg.data)
+        except Exception:
+            pass
+
     def classify_color_hsv(self, bgr_crop):
         if bgr_crop.size == 0:
             return 'unknown', -1.0
@@ -140,20 +218,32 @@ class OakDBottleNode(Node):
             return 'unknown', -1.0
 
         hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
-        mask = (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
-        if np.count_nonzero(mask) < 15:
-            return 'unknown', -1.0
+        sat_mask = (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 50)
+        white_mask = (hsv[:, :, 1] <= 65) & (hsv[:, :, 2] >= 115)
 
-        med_hue = float(np.median(hsv[:, :, 0][mask]))
-        if med_hue < 10 or med_hue > 170:
-            return 'red', med_hue
-        elif 20 <= med_hue <= 35:
-            return 'yellow', med_hue
-        elif 40 <= med_hue <= 85:
-            return 'green', med_hue
-        elif 95 <= med_hue <= 135:
-            return 'blue', med_hue
-        return 'unknown', med_hue
+        sat_cnt = int(np.count_nonzero(sat_mask))
+        white_cnt = int(np.count_nonzero(white_mask))
+        total = inner.shape[0] * inner.shape[1]
+
+        # White plastic bottle: low saturation, high brightness dominates inner crop
+        if white_cnt >= max(15, int(total * 0.20)) and white_cnt >= sat_cnt * 1.5:
+            return 'white', -1.0
+
+        if sat_cnt >= 15:
+            med_hue = float(np.median(hsv[:, :, 0][sat_mask]))
+            if med_hue < 10 or med_hue > 170:
+                return 'red', med_hue
+            elif 20 <= med_hue <= 35:
+                return 'yellow', med_hue
+            elif 40 <= med_hue <= 85:
+                return 'green', med_hue
+            elif 95 <= med_hue <= 135:
+                return 'blue', med_hue
+            return 'unknown', med_hue
+
+        if white_cnt >= 15:
+            return 'white', -1.0
+        return 'unknown', -1.0
 
     def get_median_depth_mm(self, depth_frame, x1, y1, x2, y2, frame_w, frame_h):
         if depth_frame is None:
@@ -184,9 +274,13 @@ class OakDBottleNode(Node):
             if in_depth is not None:
                 depth_frame = in_depth.getFrame()
 
+        # Mask bottom 32px so blue claw tips are never detected as bottles
+        infer_frame = frame.copy()
+        infer_frame[max(0, frame_h - 32):, :] = 0
+
         t0 = time.time()
         results = self.model.predict(
-            frame,
+            infer_frame,
             classes=[BOTTLE_CLASS_ID],
             conf=CONF_THRESH,
             imgsz=512,
@@ -194,22 +288,48 @@ class OakDBottleNode(Node):
         )[0]
         ms = (time.time() - t0) * 1000.0
 
+        with self._pricing_lock:
+            pricing = dict(self._pricing)
+
         detections = []
         for box in results.boxes:
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(frame_w, x2), min(frame_h, y2)
+            # Ignore tiny/bottom-edge claw artifacts
+            if (y2 - y1) < 35 or y1 > (frame_h - 60):
+                continue
 
             conf = float(box.conf[0])
             color, med_hue = self.classify_color_hsv(frame[y1:y2, x1:x2])
-            points = COLOR_POINTS[color]
+
+            if color == 'blue':
+                category = 'copper_scrap'
+                cost_usd = round(float(pricing['copper_usd']), 2)
+                box_bgr = (0, 165, 255)
+                tag = 'COPPER'
+            elif color == 'white':
+                category = 'plastic_bottle'
+                cost_usd = round(float(pricing['bottle_usd']), 2)
+                box_bgr = (255, 255, 255)
+                tag = 'BOTTLE'
+            else:
+                category = 'other'
+                cost_usd = 0.00
+                box_bgr = (0, 220, 140)
+                tag = f'{color.upper()}'
+
             error_x = ((x1 + x2) / 2.0 - frame_w / 2.0) / (frame_w / 2.0)
             bottom_ratio = y2 / float(frame_h)
             z_mm = self.get_median_depth_mm(depth_frame, x1, y1, x2, y2, frame_w, frame_h)
 
             detections.append({
                 'color': color,
-                'points': points,
+                'category': category,
+                'points': cost_usd,       # points = dollar amount (USD)
+                'cost_usd': cost_usd,
+                'region': pricing['region_label'],
+                'program': pricing['program'],
                 'conf': round(conf, 2),
                 'error_x': round(error_x, 3),
                 'z_mm': z_mm,
@@ -218,10 +338,10 @@ class OakDBottleNode(Node):
 
             if self.streamer is not None:
                 z_str = f'{z_mm}mm' if z_mm else 'N/A'
-                label = f'{color}({points}pt) H:{med_hue:.0f} ex:{error_x:+.2f} z:{z_str}'
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                label = f'{tag} ${cost_usd:.2f} ex:{error_x:+.2f} z:{z_str}'
+                cv2.rectangle(frame, (x1, y1), (x2, y2), box_bgr, 2)
                 cv2.putText(frame, label, (x1, max(20, y1 - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 0), 2)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, box_bgr, 2)
 
         # Sort closest bottle first (fallback to bottom_ratio if depth is None)
         detections.sort(key=lambda d: d['z_mm'] if d['z_mm'] is not None else 99999)
@@ -235,13 +355,25 @@ class OakDBottleNode(Node):
             self._last_det_log = now
             top = detections[0]
             self.get_logger().info(
-                f"Detected {len(detections)} bottle(s) | closest: {top['color']} "
-                f"ex={top['error_x']:+.2f} z={top['z_mm']}mm ({ms:.0f}ms)"
+                f"Detected {len(detections)} item(s) | closest: {top['color']}/{top['category']} "
+                f"${top['cost_usd']:.2f} ex={top['error_x']:+.2f} z={top['z_mm']}mm ({ms:.0f}ms)"
             )
 
         if self.streamer is not None:
-            cv2.putText(frame, f'ROS2 | Infer: {ms:.0f}ms', (10, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+            st = self._mission_stats
+            hud1 = (
+                f"ROS2 | {ms:.0f}ms | Earned: ${st.get('total_usd', 0.0):.2f} "
+                f"({st.get('copper', 0)} Cu, {st.get('bottles', 0)} bottle)"
+            )
+            hud2 = (
+                f"{pricing['region_label']} [{pricing['source']}] | "
+                f"Cu: ${pricing['copper_usd']:.2f} (${pricing['copper_spot_usd_lb']:.2f}/lb) | "
+                f"Bottle: ${pricing['bottle_usd']:.2f}"
+            )
+            cv2.putText(frame, hud1, (10, 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 255), 2)
+            cv2.putText(frame, hud2, (10, 44),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (200, 255, 200), 1)
             self.streamer.update(frame)
 
     def cleanup(self):

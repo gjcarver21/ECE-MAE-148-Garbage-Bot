@@ -1,8 +1,20 @@
+import glob
 import time
 import rclpy
 import serial
 from rclpy.node import Node
 from std_srvs.srv import Trigger
+
+
+def find_pico_port(fallback):
+    for sys_tty in sorted(glob.glob('/sys/class/tty/ttyACM*')):
+        try:
+            vid = open(sys_tty + '/device/../idVendor').read().strip().lower()
+            if vid == '2e8a':
+                return '/dev/' + sys_tty.split('/')[-1]
+        except OSError:
+            pass
+    return fallback
 
 
 def clamp(v, lo, hi):
@@ -13,7 +25,7 @@ class GrabberNode(Node):
     def __init__(self):
         super().__init__('grabber_node')
 
-        # Serial link to Pico (VESC typically uses /dev/ttyACM0)
+        # Serial link to Pico (VESC typically uses /dev/ttyACM0; auto-detects Pico VID 2e8a)
         self.declare_parameter('port', '/dev/ttyACM1')
         self.declare_parameter('baud', 115200)
 
@@ -22,18 +34,18 @@ class GrabberNode(Node):
         self.declare_parameter('grip_channel', 1)
 
         # Gripper degrees
-        self.declare_parameter('grip_open_deg', 40.0)
-        self.declare_parameter('grip_closed_deg', 110.0)
+        self.declare_parameter('grip_open_deg', 20.0)
+        self.declare_parameter('grip_closed_deg', 180.0)
 
         # Twist degrees
-        self.declare_parameter('twist_home_deg', 90.0)
-        self.declare_parameter('twist_grab_deg', 90.0)
-        self.declare_parameter('twist_carry_deg', 150.0)
+        self.declare_parameter('twist_home_deg', 155.0)
+        self.declare_parameter('twist_grab_deg', 155.0)
+        self.declare_parameter('twist_carry_deg', 40.0)
         self.declare_parameter('twist_min_deg', 20.0)
         self.declare_parameter('twist_max_deg', 160.0)
 
         # Behavior
-        self.declare_parameter('release_after_carry', False)
+        self.declare_parameter('release_after_carry', True)
         self.declare_parameter('settle_s', 0.7)
         self.declare_parameter('slew_deg_per_s', 120.0)
 
@@ -51,20 +63,33 @@ class GrabberNode(Node):
         self.settle = float(g('settle_s'))
         self.slew = float(g('slew_deg_per_s'))
 
-        # Open the Pico serial port
-        self.ser = serial.Serial(g('port'), int(g('baud')), timeout=0.1)
+        # Open the Pico serial port (auto-detect VID 2e8a and recover from MicroPython REPL if needed)
+        pico_port = find_pico_port(g('port'))
+        self.pico_port = pico_port
+        self.ser = serial.Serial(pico_port, int(g('baud')), timeout=0.2)
         time.sleep(0.5)
+        self.ser.reset_input_buffer()
+        self.ser.write(b'P\n')
+        time.sleep(0.2)
+        if b'PONG' not in self.ser.read(256):
+            self.get_logger().warn('Pico did not reply PONG — exiting REPL & soft-rebooting main.py')
+            self.ser.write(b'\x03\x02')
+            time.sleep(0.2)
+            self.ser.write(b'\x04')
+            time.sleep(1.0)
+            self.ser.reset_input_buffer()
 
         # Move to stowed pose on startup
         self.angles = {self.twist_ch: self.twist_home, self.grip_ch: self.grip_open}
         self._write(self.twist_ch, self.twist_home)
+        time.sleep(0.8)
         self._write(self.grip_ch, self.grip_open)
 
         self.create_service(Trigger, 'grabber/pickup', self.pickup_cb)
         self.create_service(Trigger, 'grabber/open', self.open_cb)
         self.create_service(Trigger, 'grabber/close', self.close_cb)
         self.create_service(Trigger, 'grabber/stow', self.stow_cb)
-        self.get_logger().info(f'Grabber node ready on {g("port")}')
+        self.get_logger().info(f'Grabber node ready on {self.pico_port}')
 
     def _write(self, ch, deg):
         """Send one angle command to the Pico: 'S <channel> <angle>'."""
