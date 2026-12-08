@@ -192,7 +192,7 @@ http://ucsdrobocar-148-04.local:5000
 
 ### Demo Video
 
-* [Watch on YouTube](Ihttps://www.youtube.com/watch?v=PAt_COVb504)
+* [Watch on YouTube](https://www.youtube.com/watch?v=PAt_COVb504)
 
 ## Acknowledgements
 
