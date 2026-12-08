@@ -1,19 +1,19 @@
-# [Project Name]: Autonomous RTK-Guided Recyclable Bottle Collection Robot
+# Garbage Bot: Autonomous RTK-Guided Recyclable Bottle Collection Robot
 
 **MAE 148 / ECE 148 Final Project**
 
-Team [X] — Fall 2026
+Team 4 — Fall 2026
 
 ## Team Members
 
 * **Gabriel Carver** — Department of Electrical and Computer Engineering
-* **[Member 2 Name]** — Department of [Electrical and Computer / Mechanical and Aerospace] Engineering
-* **[Member 3 Name]** — Department of [Electrical and Computer / Mechanical and Aerospace] Engineering
-* **[Member 4 Name]** — Department of [Electrical and Computer / Mechanical and Aerospace] Engineering
+* **Efim Beliakov** — Department of Mechanical and Aerospace Engineering
+* **Forrest Olsen** — Department of Mechanical and Aerospace Engineering
+* **Sean Ruiz** — Department of Electrical and Computer Engineering
 
 ## Abstract
 
-**[Project Name]** is an autonomous 1/10-scale UCSD RoboCar engineered to patrol outdoor walkways, detect recyclable bottles and cans in real time, and physically collect them. The vehicle navigates a pre-recorded centimeter-accurate RTK GPS route using a Quectel LG69T GNSS receiver paired with Point One Polaris corrections, while an OAK-D-Lite RGB-D camera performs on-device object detection and stereo depth estimation.
+**Garbage Bot** is an autonomous 1/10-scale UCSD RoboCar engineered to patrol outdoor walkways, detect recyclable bottles and cans in real time, and physically collect them. The vehicle navigates a pre-recorded centimeter-accurate RTK GPS route using a Quectel LG69T GNSS receiver paired with Point One Polaris corrections, while an OAK-D-Lite RGB-D camera performs on-device object detection and stereo depth estimation.
 
 When a recyclable bottle is detected within range, the mission state machine transitions from GPS waypoint following to closed-loop visual servoing, slows down to align the front-mounted claw, stops at a calibrated stereo-depth threshold (`455 mm`), and actuates a Raspberry Pi Pico 2 W servo grabber to secure the bottle. Throughout the run, the perception node serves a live MJPEG web dashboard displaying bounding boxes, millimeter depth, and estimated recycling redemption value calculated from live GPS-based regional pricing.
 
@@ -188,11 +188,11 @@ http://ucsdrobocar-148-04.local:5000
 
 ### Final Presentation Slides
 
-* [View slides on Google Slides](INSERT_SLIDES_URL)
+* [View slides on Google Slides](https://docs.google.com/presentation/d/1gKVNRfJh8Ovj6pmfD88cOPSe6D_nqLjwNndooeRkVkw/edit?usp=sharing)
 
 ### Demo Video
 
-* [Watch on YouTube](INSERT_YOUTUBE_URL)
+* [Watch on YouTube](Ihttps://www.youtube.com/watch?v=PAt_COVb504)
 
 ## Acknowledgements
 
@@ -200,7 +200,7 @@ Thank you to Professor Jack Silberman and the MAE 148 / ECE 148 teaching assista
 
 ## Contacts
 
-* **Gabriel Carver** — Electrical and Computer Engineering | [Email](mailto:<INSERT_EMAIL>) | [GitHub](INSERT_GITHUB_URL)
-* **[Member 2 Name]** — [Department] | [Email](mailto:<INSERT_EMAIL>) | [GitHub](INSERT_GITHUB_URL)
-* **[Member 3 Name]** — [Department] | [Email](mailto:<INSERT_EMAIL>) | [GitHub](INSERT_GITHUB_URL)
-* **[Member 4 Name]** — [Department] | [Email](mailto:<INSERT_EMAIL>) | [GitHub](INSERT_GITHUB_URL)
+* **Gabriel Carver** — Electrical and Computer Engineering | [Email](mailto:gcarver@ucsd.edu) | [GitHub](https://github.com/gjcarver21)
+* **Efim Beliakov** — Mechanical and Aerospace Engineering | [Email](mailto:ebeliakov@ucsd.edu) | [GitHub](https://github.com/Forrest-Ol)
+* **Forrest Olsen** — Mechanical and Aerospace Engineering | [Email](mailto:folsen@ucsd.edu) | [GitHub](https://github.com/ebeliakov)
+* **Sean Ruiz** — Electrical and Computer Engineering | [Email](mailto:s4ruiz@ucsd.edu) | [GitHub](https://github.com/SeanKenRuiz)
